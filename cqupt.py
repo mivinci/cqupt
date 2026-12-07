@@ -1,18 +1,24 @@
-from argparse import ArgumentParser
-from base64 import b64decode
-from getpass import getpass
-from urllib.request import urlopen, Request
-import re
-import socket
-import os
-import sys
+import argparse
+import base64
+import getpass
+import html
+import http.client
+import ipaddress
 import json
+import os
+import re
+import sys
 import time
-import logging
+from dataclasses import dataclass
+from urllib.parse import parse_qs, urlencode, urlsplit
 
-HOST = "192.168.200.2:801"
-REFERER = "http://192.168.200.2/"
-PORTAL = "http://192.168.200.2:801/eportal"
+PORTAL_HOST = "192.168.200.2"
+PORTAL_PAGE = f"http://{PORTAL_HOST}/a79.htm"
+PORTAL_API = f"http://{PORTAL_HOST}:803/eportal/portal"
+PROBE = "http://223.5.5.5/"
+CALLBACK = "dr1003"
+TIMEOUT = 5
+MAX_BODY = 128 * 1024
 
 AGENTS = {
     "android-chrome": "Mozilla/5.0 (Linux; Android 12; Pixel 6 Build/SD1A.210817.023; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/94.0.4606.71 Mobile Safari/537.36",
@@ -25,164 +31,211 @@ AGENTS = {
 ISP = ("cmcc", "telecom", "unicom", "xyw")
 
 
-def get_uac_passwd(args) -> str:
-    passwd = os.getenv("CQUPT_UAC_PASSWORD")
-    if passwd:
-        return passwd
-
-    if not sys.stdin.isatty():
-        return sys.stdin.readline().strip("\n")
-
-    if args.passwd:
-        return args.passwd
-
-    return getpass(f"[cqupt] password for {args.account}: ")
+class PortalError(Exception):
+    pass
 
 
-def get_ipv4a(args) -> list[str]:
-    if args.ipv4 != "auto":
-        return [args.ipv4]
-    return socket.gethostbyname_ex(socket.gethostname())[2]
+@dataclass(frozen=True)
+class Connection:
+    ip: str
+    mac: str
+    ac_ip: str
+    ac_name: str
+    vlan: str
 
 
-def get_maca(args) -> str:
-    return args.mac.replace(":", "").replace("-", "").lower()
-
-
-def get_ua(args) -> str:
-    if not args.ua in AGENTS:
-        raise KeyError(f"invalid user agent: {args.ua}")
-    return AGENTS[args.ua]
-
-
-def get_isp(args) -> str:
-    if not args.isp in ISP:
-        raise KeyError(f"invalid ISP name: {args.isp}")
-    return args.isp
-
-
-def try_decode(s: str) -> str:
+def get(url, agent):
+    target = urlsplit(url)
+    headers = {"User-Agent": agent}
+    if target.hostname == PORTAL_HOST:
+        headers["Referer"] = PORTAL_PAGE
+    connection = http.client.HTTPConnection(target.hostname, target.port, timeout=TIMEOUT)
     try:
-        if s.startswith("\\u"):
-            return bytes(s, "utf-8").decode("unicode_escape")
+        path = target.path
+        if target.query:
+            path += "?" + target.query
+        # Direct HTTP: do not use environment proxies or follow redirects.
+        connection.request("GET", path, headers=headers)
+        with connection.getresponse() as response:
+            body = response.read(MAX_BODY + 1)
+            if len(body) > MAX_BODY:
+                raise PortalError("HTTP response exceeded size limit.")
+            return response.status, response.getheader("Location"), body.decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException):
+        raise PortalError("HTTP request failed; check connectivity to the campus network.") from None
+    finally:
+        connection.close()
+
+
+def normalize_mac(mac):
+    return mac.replace(":", "").replace("-", "").upper()
+
+
+def probe(agent):
+    status, location, body = get(PROBE, agent)
+    next_url = re.search(r"<NextURL>\s*([^<]+?)\s*</NextURL>", body, re.IGNORECASE)
+    if status == 404 and not location and not next_url:
+        return None
+    if not (300 <= status < 400 and location):
+        location = html.unescape(next_url.group(1)) if next_url else None
+    if not location:
+        raise PortalError("Campus portal redirect not found; check the network and proxy settings.")
+
+    try:
+        target = urlsplit(location)
+        if target.scheme != "http" or target.netloc not in (PORTAL_HOST, f"{PORTAL_HOST}:80"):
+            raise ValueError
+        if target.path != "/a79.htm":
+            raise ValueError
+        query = parse_qs(target.query)
+        ip = str(ipaddress.IPv4Address(query["wlanuserip"][0]))
+        ac_ip = str(ipaddress.IPv4Address(query["wlanacip"][0]))
+        mac = normalize_mac(query["mac"][0])
+        if not re.fullmatch(r"[0-9A-F]{12}", mac):
+            raise ValueError
+        return Connection(ip, mac, ac_ip, query.get("wlanacname", [""])[0], query.get("vlanid", ["0"])[0])
+    except (KeyError, ValueError):
+        raise PortalError("Invalid or unexpected campus portal redirect.") from None
+
+
+def api(path, params, agent):
+    status, _, body = get(f"{PORTAL_API}/{path}?{urlencode(params)}", agent)
+    if status != 200:
+        raise PortalError(f"ePortal {path} returned HTTP {status}.")
+    body = body.strip()
+    jsonp = re.fullmatch(rf"{CALLBACK}\s*\((.*)\)\s*;?", body, flags=re.DOTALL)
+    try:
+        result = json.loads(jsonp.group(1) if jsonp else body)
+    except ValueError:
+        raise PortalError(f"Invalid ePortal {path} response.") from None
+    if not isinstance(result, dict):
+        raise PortalError(f"Invalid ePortal {path} response.")
+    return result
+
+
+def b64(value):
+    return base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+
+def load_config(client, agent):
+    response = api("page/loadConfig", {
+        "callback": CALLBACK,
+        "wlan_user_ip": b64(client.ip),
+        "wlan_ac_ip": b64(client.ac_ip),
+        "wlan_vlan_id": client.vlan,
+    }, agent)
+    config = response.get("data")
+    if str(response.get("code")) != "1" or not isinstance(config, dict):
+        raise PortalError("ePortal did not provide the login page configuration.")
+    if str(config.get("login_method")) != "1" or not all(
+        isinstance(config.get(field), (str, int)) and str(config[field])
+        for field in ("program_index", "page_index")
+    ):
+        raise PortalError("Unsupported or incomplete ePortal login configuration.")
+    return config
+
+
+def login(client, config, account, password, agent):
+    use_b64 = str(config.get("no_filter_accandpwd")) == "1"
+    fields = {
+        "callback": CALLBACK,
+        "login_method": "1",
+        "user_account": b64(account) if use_b64 else account,
+        "user_password": b64(password) if use_b64 else password,
+        "is_base64encode": "1" if use_b64 else "0",
+        "wlan_user_ip": client.ip,
+        "wlan_user_ipv6": "",
+        "wlan_user_mac": client.mac,
+        "wlan_vlan_id": client.vlan,
+        "wlan_ac_ip": client.ac_ip,
+        "wlan_ac_name": client.ac_name,
+        "authex_enable": "0",
+        "enable_r3": config.get("enable_r3", ""),
+        "terminal_type": "1",
+        "mac_type": "0",
+        "rcn": config.get("rcn", ""),
+        "jsVersion": "4.X",
+        "operate": "portal_login",
+        "program_index": config["program_index"],
+        "page_index": config["page_index"],
+    }
+    # Portal parameter encoding, not transport encryption.
+    key = 0
+    for byte in client.ip.encode("ascii"):
+        key ^= byte
+    params = {
+        name: bytes(byte ^ key for byte in str(value if value is not None else "").encode("utf-8")).hex()
+        for name, value in fields.items()
+    }
+    params.update(encrypt="1", lang="zh", v="998")
+    return api("login", params, agent)
+
+
+def get_password(args):
+    password = os.getenv("CQUPT_UAC_PASSWORD") or args.passwd
+    if password is None:
+        if sys.stdin.isatty():
+            password = getpass.getpass("Campus password: ")
         else:
-            return b64decode(s).decode()
-    except:
-        return s
-
-def extract(varname: str, html: str) -> str:
-    m = re.search(rf"{varname}\s*=\s*['\"]([^'\"]+)['\"]", html)
-    return m.group(1) if m else None
-
-def get_wlan_ip(login_url: str) -> str:
-    req = Request(login_url)
-    with urlopen(req, timeout=5) as resp:
-        raw = resp.read()
-        charset = resp.headers.get_content_charset() or "gb2312"
-        html = raw.decode(charset, errors="ignore")
-    for name in ("v46ip", "ss5", "v4ip"):
-        val = extract(name, html)
-        if val:
-            return val
-    hex3 = extract("ss3")
-    if hex3:
-        if len(hex3) % 2:
-            hex3 = "0" + hex3
-        parts = [str(int(hex3[i : i + 2], 16)) for i in range(0, len(hex3), 2)]
-        return ".".join(parts)
-
-    return None
+            password = sys.stdin.readline().rstrip("\r\n")
+    if not password:
+        raise PortalError("No login password provided.")
+    return password
 
 
-def connect(
-    args,
-    ipv4a,
-    attempt=2,
-) -> bool:
-    account = args.account
-    passwd = get_uac_passwd(args)
-    isp = get_isp(args)
-    maca = get_maca(args)
-    agent = get_ua(args)
+def run(args):
+    agent = AGENTS[args.ua]
+    client = probe(agent)
+    if client is None:
+        print("Campus network is already online.")
+        return
+    if args.ipv4 != "auto" and args.ipv4 != client.ip:
+        raise PortalError("The portal detected a different IPv4 address than --ipv4-addr.")
+    if args.mac != "auto" and normalize_mac(args.mac) not in ("000000000000", client.mac):
+        raise PortalError("The portal detected a different MAC address than --mac-addr.")
 
-    logging.info(f"正在尝试以 {account}@{isp} {ipv4a}({maca}) {args.ua} 登录...")
+    config = load_config(client, agent)
+    account = f",0,{args.account}@{args.isp}"
+    password = get_password(args)
+    try:
+        response = login(client, config, account, password, agent)
+    except PortalError as error:
+        raise PortalError(f"{error} Login was not retried; verify connectivity before retrying.") from None
+    if str(response.get("result")) not in ("1", "ok") and str(response.get("ret_code")) != "2":
+        raise PortalError("ePortal rejected the login. Check the account, password and ISP.")
 
-    url = f"{PORTAL}?c=Portal&a=login&callback=dr1003&login_method=1&wlan_user_ip={ipv4a}&wlan_user_mac={maca}&user_account=,0,{account}@{isp}&user_password={passwd}&jsVersion=3.3.3"
-    req = Request(url)
-    req.add_header("Host", HOST)
-    req.add_header("Referer", REFERER)
-    req.add_header("User-Agent", agent)
-
-    for i in range(attempt):
-        with urlopen(req) as res:
-            res_raw = res.read().decode()[7:-1]
-            res_dict = json.loads(res_raw)
-            logging.info(f"Attempt ({i+1}/{attempt})")
-            if res_dict["result"] == "1" and try_decode(res_dict["msg"] == "认证成功"):
-                logging.info(f"Succeed. Have fun :)")
-                return True
-            elif res_dict["result"] == "0":
-                code = res_dict["ret_code"]
-                msg_raw = res_dict["msg"]
-                if code == 1:
-                    msg = "错误的内网ip" if msg_raw == "" else try_decode(msg_raw)
-                    logging.info(msg)
-                    logging.info("切换内网ip，再次尝试登录")
-                    return False
-                elif code == 2:
-                    logging.info("您已经登录")
-                    return True
-                else:
-                    logging.info("未知错误")
-            time.sleep(1.0)
-    return False
+    # Retry only the connectivity check, never the credential submission.
+    for attempt in range(3):
+        if attempt:
+            time.sleep(1)
+        try:
+            if probe(agent) is None:
+                print("Campus login succeeded; Internet connectivity verified.")
+                return
+        except PortalError:
+            pass
+    raise PortalError("ePortal accepted the login, but Internet connectivity could not be verified.")
 
 
-def run(args) -> bool:
-    ipv4a_list = get_ipv4a(args)
-    wlan_ip = get_wlan_ip(REFERER)
-    if wlan_ip:
-        ipv4a_list.insert(0, wlan_ip)
-    for ipv4a in ipv4a_list:
-        if connect(args, ipv4a):
-            return True
-    return False
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Log in to the CQUPT campus network (ePortal).")
+    parser.add_argument("account", help="unified authentication account")
+    parser.add_argument("--isp", choices=ISP, default="cmcc", help="network provider (default: cmcc)")
+    parser.add_argument("--ipv4-addr", dest="ipv4", default="auto", help="check the portal-detected IPv4 address")
+    parser.add_argument("--mac-addr", dest="mac", default="auto", help="check the portal-detected MAC address")
+    parser.add_argument("--user-agent", dest="ua", choices=AGENTS, default="linux-firefox")
+    parser.add_argument("--force-password", dest="passwd", help="provide the password on the command line (discouraged)")
+    args = parser.parse_args(argv)
+    try:
+        run(args)
+    except (PortalError, EOFError) as error:
+        print(f"Error: {error or 'No login password provided.'}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Login canceled.", file=sys.stderr)
+        return 130
+    return 0
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="[%(levelname)-5s] %(message)s")
-
-    parser = ArgumentParser(description="[cqupt] 0.0.1")
-    parser.add_argument("account", help="specify your unified authentication code")
-    parser.add_argument(
-        "--isp",
-        dest="isp",
-        default="cmcc",
-        help="specify your ISP, choose `cmcc` for China Mobile, `telecom` for China Telecom, `unicom` for Chine Unicom and `xyw` if you are a teacher (default: cmcc)",
-    )
-    parser.add_argument(
-        "--ipv4-addr",
-        dest="ipv4",
-        default="auto",
-        help="specify a local IPv4 address (default: auto)",
-    )
-    parser.add_argument(
-        "--mac-addr",
-        dest="mac",
-        default="00:00:00:00:00:00",
-        help="specify a physical address (default: 00:00:00:00:00:00)",
-    )
-    parser.add_argument(
-        "--user-agent",
-        dest="ua",
-        default="linux-firefox",
-        help="specify a user agent, available options are: android-chrome, ios-safari, macos-safari, windows-edge, linux-firefox (default: linux-firefox)",
-    )
-    parser.add_argument(
-        "--force-password",
-        dest="passwd",
-        help="specify your UAC password implicitly (not recommended)",
-    )
-    args = parser.parse_args()
-
-    run(args)
+    sys.exit(main())
